@@ -14,6 +14,8 @@ permissions:
 env:
   LOCAL_IMAGE: devopslab-api:local-${{ github.sha }}
   GHCR_IMAGE: ghcr.io/andriykap/devopslab-api
+  SYFT_VERSION: v1.57.1
+  SYFT_SHA256: bf52519eb57f675d47c07d43213cb6dff6449f3d6d1147ff6701ed91f44eef0c
 
 jobs:
   build-scan-publish:
@@ -82,6 +84,52 @@ jobs:
           ignore-unfixed: true
           vuln-type: os,library
           severity: HIGH,CRITICAL
+
+# Install pinned Syft release and verify archive integrity
+      - name: Install Syft CLI
+        shell: bash
+        run: |
+          VERSION="${SYFT_VERSION#v}"
+          ARCHIVE="syft_${VERSION}_linux_amd64.tar.gz"
+          curl -fsSL "https://github.com/anchore/syft/releases/download/${SYFT_VERSION}/${ARCHIVE}" -o "$ARCHIVE"
+          echo "$SYFT_SHA256  $ARCHIVE" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/syft-bin"
+          tar -xzf "$ARCHIVE" -C "$RUNNER_TEMP/syft-bin" syft
+          echo "$RUNNER_TEMP/syft-bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/syft-bin/syft" version
+
+      # Generate SPDX SBOM from the scanned local image
+      - name: Generate SBOM and image metadata
+        shell: bash
+        run: |
+          syft scan "docker:$LOCAL_IMAGE" -o spdx-json=sbom.spdx.json
+          IMAGE_ID=$(docker image inspect "$LOCAL_IMAGE" --format '{{.Id}}')
+          {
+            echo "GIT_COMMIT_SHA=$GITHUB_SHA"
+            echo "DOCKER_IMAGE_ID=$IMAGE_ID"
+            echo "SYFT_VERSION=$SYFT_VERSION"
+          } > image-metadata.txt
+
+      - name: Validate SBOM
+        shell: bash
+        run: |
+          test -s sbom.spdx.json
+          test -s image-metadata.txt
+          jq -e '.packages | length > 0' sbom.spdx.json
+
+          # Emit inventory evidence for review without downloading the ZIP.
+          cat image-metadata.txt
+          jq '{spdxVersion, name, packageCount: (.packages | length), relationshipCount: (.relationships | length), samplePackages: [.packages[] | select(.name | test("openssl|libssl|libc6|zlib|aspnet|dotnet|DevOpsLab"; "i")) | {name, versionInfo}] | .[:30]}' sbom.spdx.json
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-${{ github.sha }}
+          path: |
+            sbom.spdx.json
+            image-metadata.txt
+          retention-days: 90
+          if-no-files-found: error
 
       # Publish the scanned image to GHCR
       - name: Login to GitHub Container Registry
