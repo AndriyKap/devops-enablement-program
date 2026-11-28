@@ -1,18 +1,22 @@
-name: Build .NET Docker Image
+name: Build, Scan & Publish .NET Docker Image
 
 on:
   pull_request:
   push:
     branches:
-      - feature/m04-docker
+      - feature/m05-security-scanning
   workflow_dispatch:
 
 permissions:
   contents: read
   packages: write
 
+env:
+  LOCAL_IMAGE: devopslab-api:local-${{ github.sha }}
+  GHCR_IMAGE: ghcr.io/andriykap/devopslab-api
+
 jobs:
-  build:
+  build-scan-publish:
     runs-on: ubuntu-latest
 
     steps:
@@ -22,6 +26,64 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      # Build once without publishing
+      - name: Build Docker image locally
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./src/DevOpsLab.Api/Dockerfile
+          push: false
+          load: true
+          tags: ${{ env.LOCAL_IMAGE }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/AndriyKap/devops-enablement-program
+          secrets: |
+            nuget_token=dummy-test-token
+          build-args: |
+            COMMIT_SHA=${{ github.sha }}
+
+      # Generate a complete vulnerability report
+      - name: Informational Trivy scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_IMAGE_SRC: docker
+        with:
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          scan-type: image
+          scanners: vuln
+          version: v0.76.2
+          format: json
+          output: trivy-report.json
+          exit-code: '0'
+          ignore-unfixed: false
+          vuln-type: os,library
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+
+      # Preserve vulnerability report
+      - name: Upload Trivy report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report-${{ github.sha }}
+          path: trivy-report.json
+          if-no-files-found: error
+
+      # Block HIGH and CRITICAL fixable vulnerabilities
+      - name: Blocking Trivy scan (Security Gate)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_IMAGE_SRC: docker
+        with:
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          scan-type: image
+          scanners: vuln
+          skip-setup-trivy: true
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+
+      # Publish the scanned image to GHCR
       - name: Login to GitHub Container Registry
         if: github.event_name == 'push'
         uses: docker/login-action@v3
@@ -30,62 +92,37 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build Docker image and publish test tags to GHCR
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./src/DevOpsLab.Api/Dockerfile
-          push: ${{ github.event_name == 'push' }}
-          tags: |
-            ghcr.io/andriykap/devopslab-api:m04-sha-${{ github.sha }}
-            ghcr.io/andriykap/devopslab-api:m04-test
-          labels: |
-            org.opencontainers.image.source=https://github.com/AndriyKap/devops-enablement-program
-          secrets: |
-            nuget_token=dummy-test-token
-          build-args: |
-            COMMIT_SHA=${{ github.sha }}
+      - name: Tag and push image to GHCR
+        if: github.event_name == 'push'
+        run: |
+          docker tag "$LOCAL_IMAGE" "$GHCR_IMAGE:m05-sha-$GITHUB_SHA"
+          docker tag "$LOCAL_IMAGE" "$GHCR_IMAGE:m05-test"
 
-      # M04 learning scan: report HIGH/CRITICAL findings without failing on vulnerabilities.
-      # The action is pinned by commit SHA due to the March 2026 supply-chain incident.
-      - name: Trivy scan (GHCR image)
-        if: ${{ github.event_name == 'push' }}
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: ghcr.io/andriykap/devopslab-api:m04-sha-${{ github.sha }}
-          scan-type: image
-          version: v0.76.2
-          format: table
-          exit-code: '0'
-          ignore-unfixed: true
-          vuln-type: os,library
-          severity: HIGH,CRITICAL
+          docker push "$GHCR_IMAGE:m05-sha-$GITHUB_SHA"
+          docker push "$GHCR_IMAGE:m05-test"
 
-      # Docker Hub publishing is opt-in. Set repo variables and token, then enable.
+      # Optionally publish the same image to Docker Hub
       - name: Login to Docker Hub
-        if: ${{ github.event_name == 'push' && vars.DOCKERHUB_PUBLISH_ENABLED == 'true' }}
+        if: github.event_name == 'push' && vars.DOCKERHUB_PUBLISH_ENABLED == 'true'
         uses: docker/login-action@v3
         with:
           username: ${{ vars.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build Docker image and publish test tags to Docker Hub
-        if: ${{ github.event_name == 'push' && vars.DOCKERHUB_PUBLISH_ENABLED == 'true' }}
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./src/DevOpsLab.Api/Dockerfile
-          push: true
-          tags: |
-            ${{ vars.DOCKERHUB_USERNAME }}/devopslab-api:m04-sha-${{ github.sha }}
-            ${{ vars.DOCKERHUB_USERNAME }}/devopslab-api:m04-test
-          labels: |
-            org.opencontainers.image.source=https://github.com/AndriyKap/devops-enablement-program
-          secrets: |
-            nuget_token=dummy-test-token
-          build-args: |
-            COMMIT_SHA=${{ github.sha }}
+      - name: Tag and push image to Docker Hub
+        if: github.event_name == 'push' && vars.DOCKERHUB_PUBLISH_ENABLED == 'true'
+        env:
+          DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_USERNAME }}/devopslab-api
+        run: |
+          docker tag "$LOCAL_IMAGE" "$DOCKERHUB_IMAGE:m05-sha-$GITHUB_SHA"
+          docker tag "$LOCAL_IMAGE" "$DOCKERHUB_IMAGE:m05-test"
+
+          docker push "$DOCKERHUB_IMAGE:m05-sha-$GITHUB_SHA"
+          docker push "$DOCKERHUB_IMAGE:m05-test"
 
       - name: Verify Docker Hub image manifest
-        if: ${{ github.event_name == 'push' && vars.DOCKERHUB_PUBLISH_ENABLED == 'true' }}
-        run: docker buildx imagetools inspect "${{ vars.DOCKERHUB_USERNAME }}/devopslab-api:m04-test"
+        if: github.event_name == 'push' && vars.DOCKERHUB_PUBLISH_ENABLED == 'true'
+        env:
+          DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_USERNAME }}/devopslab-api
+        run: |
+          docker buildx imagetools inspect "$DOCKERHUB_IMAGE:m05-test"
