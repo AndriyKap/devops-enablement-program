@@ -7,7 +7,11 @@ on:
   push:
     branches:
       - main
+      - feature/m06-runners-deployment
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -42,6 +46,25 @@ jobs:
         with:
           name: api-publish
           path: artifacts/api/
+          if-no-files-found: error
+
+      - name: Package API and generate checksum and metadata
+        shell: bash
+        run: |
+          mkdir -p deployment
+          tar -czf deployment/api.tar.gz -C artifacts/api .
+          cd deployment
+          sha256sum api.tar.gz > api.tar.gz.sha256
+          printf 'GIT_COMMIT_SHA=%s\nGITHUB_RUN_ID=%s\nGITHUB_RUN_ATTEMPT=%s\n' \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > metadata.txt
+          cat metadata.txt api.tar.gz.sha256
+
+      - name: Upload deployment artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-deployment
+          path: deployment/
+          retention-days: 14
           if-no-files-found: error
 
   test:
@@ -90,3 +113,61 @@ jobs:
           name: test-results-trx
           path: TestResults/*.trx
           if-no-files-found: error
+
+  verify-deployment:
+    needs: [build, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: Download deployment artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: api-deployment
+          path: deployment/
+
+      - name: Verify package integrity and metadata
+        shell: bash
+        working-directory: deployment
+        run: |
+          sha256sum --check --strict api.tar.gz.sha256
+          grep -Fx "GIT_COMMIT_SHA=$GITHUB_SHA" metadata.txt
+          grep -Fx "GITHUB_RUN_ID=$GITHUB_RUN_ID" metadata.txt
+          cat metadata.txt
+          mkdir -p app
+          tar -xzf api.tar.gz -C app
+          test -s app/DevOpsLab.Api.dll
+
+      - name: Smoke test published API without rebuilding
+        shell: bash
+        working-directory: deployment/app
+        env:
+          ASPNETCORE_URLS: http://127.0.0.1:5080
+          ASPNETCORE_ENVIRONMENT: Production
+        run: |
+          dotnet --list-runtimes
+          dotnet --list-runtimes | grep -E '^Microsoft\.AspNetCore\.App 10\.'
+          dotnet DevOpsLab.Api.dll > api.log 2>&1 &
+          api_pid=$!
+          cleanup() {
+            kill "$api_pid" 2>/dev/null || true
+            wait "$api_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          for attempt in {1..30}; do
+            if ! kill -0 "$api_pid" 2>/dev/null; then
+              break
+            fi
+            if curl --fail --silent --show-error --max-time 2 \
+              http://127.0.0.1:5080/health -o health.json \
+              && jq -e '.status == "healthy"' health.json; then
+              cat health.json
+              echo "Smoke test passed: published API is healthy"
+              exit 0
+            fi
+            sleep 1
+          done
+          cat api.log
+          echo "::error::Published API did not pass the health check"
+          exit 1
